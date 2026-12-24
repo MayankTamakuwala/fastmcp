@@ -6,13 +6,15 @@ same way a plain tool function does. See #6796.
 """
 
 import datetime
+import json
 import uuid
 from enum import Enum
 from typing import Annotated, Any
 
+import httpx2
 import pytest
 from mcp_types import TextContent
-from pydantic import AfterValidator, BaseModel, BeforeValidator, Field
+from pydantic import AfterValidator, BaseModel, BeforeValidator, Field, SecretStr
 from pydantic import ValidationError as PydanticValidationError
 
 from fastmcp import FastMCP
@@ -463,7 +465,8 @@ async def test_strict_forwarding_of_received_and_kwargs_values(transform_fn):
     assert _text(result) == "parent when=date ident=UUID"
 
 
-async def test_strict_forwarding_keeps_changed_values():
+@pytest.mark.parametrize("strict", [False, True])
+async def test_forwarding_keeps_changed_values(strict):
     def parent(code: str, p: Point, ident: uuid.UUID) -> str:
         return f"parent code={code} p={p.x},{p.y} ident={type(ident).__name__}"
 
@@ -473,7 +476,7 @@ async def test_strict_forwarding_keeps_changed_values():
         p.x = 9
         return await forward(code=code, p=p, ident=ident)
 
-    mcp = FastMCP(strict_input_validation=True)
+    mcp = FastMCP(strict_input_validation=strict)
     mcp.add_tool(
         Tool.from_tool(
             Tool.from_function(parent), name="changed", transform_fn=transform
@@ -491,6 +494,89 @@ async def test_strict_forwarding_keeps_changed_values():
         )
 
     assert _text(result) == "parent code=abc p=9,2 ident=UUID"
+
+
+EVENT_SPEC = {
+    "openapi": "3.1.0",
+    "info": {"title": "Events", "version": "1"},
+    "paths": {
+        "/events": {
+            "post": {
+                "operationId": "create_event",
+                "requestBody": {
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "properties": {
+                                    "when": {"type": "string", "format": "date-time"},
+                                    "color": {"type": "string", "enum": ["red"]},
+                                    "p": {"type": "object"},
+                                    "secret": {"type": "string"},
+                                    "since": {"type": "string", "format": "date"},
+                                },
+                            }
+                        }
+                    }
+                },
+                "responses": {"200": {"description": "OK"}},
+            }
+        }
+    },
+}
+
+
+async def _forwards_event(
+    when: datetime.datetime,
+    color: Color,
+    p: Point,
+    secret: SecretStr,
+    since: datetime.date = datetime.date(2024, 1, 1),
+) -> ToolResult:
+    return await forward(when=when, color=color, p=p, secret=secret, since=since)
+
+
+async def _forwards_event_raw(
+    when: datetime.datetime,
+    color: Color,
+    p: Point,
+    secret: SecretStr,
+    since: datetime.date = datetime.date(2024, 1, 1),
+) -> ToolResult:
+    return await forward_raw(when=when, color=color, p=p, secret=secret, since=since)
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("transform_fn", [_forwards_event, _forwards_event_raw])
+async def test_unchanged_values_reach_a_json_parent_as_sent(transform_fn, strict):
+    """An OpenAPI tool sends its arguments as JSON, so converted values passed
+    on unchanged reach it as the client sent them, and an omitted one as its
+    advertised default."""
+    bodies: list[Any] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        bodies.append(json.loads(request.content))
+        return httpx2.Response(200, json={})
+
+    transport = httpx2.MockTransport(handler)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://api") as http:
+        parent = await FastMCP.from_openapi(EVENT_SPEC, client=http).get_tool(
+            "create_event"
+        )
+        assert parent is not None
+        mcp = FastMCP(strict_input_validation=strict)
+        mcp.add_tool(Tool.from_tool(parent, name="event", transform_fn=transform_fn))
+
+        arguments = {
+            "when": "2024-03-01T12:00:00+00:00",
+            "color": "red",
+            "p": {"x": 1, "y": 2},
+            "secret": "hunter2",
+        }
+        async with Client(mcp) as client:
+            await client.call_tool("event", arguments)
+
+    assert bodies == [{**arguments, "since": "2024-01-01"}]
 
 
 async def test_annotated_kwargs_values_are_validated():
