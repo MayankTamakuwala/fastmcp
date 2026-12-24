@@ -177,21 +177,26 @@ _received_arguments: ContextVar[_ReceivedArguments | None] = ContextVar(
 
 
 def _as_sent(arguments: dict[str, Any]) -> dict[str, Any]:
-    """Forwarded arguments that strict validation can check, where possible.
+    """Forwarded arguments, with values passed on unchanged turned back into
+    what the client sent.
+
+    A transform_fn receives validated Python values, such as a date, an enum
+    member or a model instance. A parent that takes JSON arguments, such as an
+    OpenAPI tool, can't send those, so each value the function received and
+    passes on unchanged is replaced with what the client sent for it. Values
+    the function built or changed are passed as they are.
 
     Under strict input validation, a parent validates a mix of JSON and Python
-    values as Python, which rejects JSON spellings such as a UUID string that
-    a transform_fn passes on through `**kwargs`. So for a mix, each value the
-    function received and passes on unchanged is replaced with the value the
-    client sent for it, and the replacements are used if every argument is
-    then JSON data.
+    values as Python, which rejects JSON spellings such as a UUID string. There
+    the replacements are used only if every argument is then JSON data.
     """
     received = _received_arguments.get()
-    is_json = [_is_json_data(value) for value in arguments.values()]
-    if received is None or all(is_json) or not any(is_json):
+    if received is None or not received.snapshots:
         return arguments
-    sent = {name: received.as_sent(value) for name, value in arguments.items()}
-    return sent if _is_json_data(sent) else arguments
+    sent = {name: received.as_sent(name, value) for name, value in arguments.items()}
+    if _strict_input_validation() and not _is_json_data(sent):
+        return arguments
+    return sent
 
 
 async def forward(**kwargs: Any) -> ToolResult:
@@ -451,7 +456,7 @@ def _with_parameter_overrides(
     def wrapper(*args: Any, **kwargs: Any) -> Any:
         received = _received_arguments.get()
         if received is not None:
-            received.values.update(kwargs)
+            received.record(kwargs)
         return fn(*args, **kwargs)
 
     parameters = []
@@ -524,35 +529,64 @@ class _ValidationTarget:
     transform_args: dict[str, ArgTransform]
 
 
+# The JSON form of a value Pydantic can't serialize.
+_NO_JSON_FORM = object()
+
+
+def _json_form(value: Any) -> Any:
+    try:
+        return to_jsonable_python(value)
+    except ValueError:  # PydanticSerializationError or a circular reference
+        return _NO_JSON_FORM
+
+
 @dataclass
 class _ReceivedArguments:
     """The arguments of one transform_fn call, as sent and as received.
 
     `sent` is what the client sent; an omitted argument counts as sending its
     advertised default from `properties`. `values` holds what the function
-    received once its arguments were validated.
+    received once its arguments were validated. `snapshots` holds the JSON
+    form of each received value that isn't JSON data, taken before the
+    function runs, so a value it changes in place can be told apart.
     """
 
     sent: dict[str, Any]
     properties: dict[str, Any]
     values: dict[str, Any]
+    snapshots: dict[str, Any]
 
-    def as_sent(self, value: Any) -> Any:
-        """The client's value for `value`, if the function received `value`
-        for that argument and the client sent exactly its JSON form;
-        otherwise `value` itself."""
-        for name, received in self.values.items():
-            if received is not value:
+    def record(self, values: dict[str, Any]) -> None:
+        self.values.update(values)
+        for name, value in values.items():
+            if value is None or isinstance(value, (str, int, float)):
                 continue
-            if name in self.sent:
-                sent = self.sent[name]
-            elif "default" in self.properties.get(name, {}):
-                sent = deepcopy(self.properties[name]["default"])
-            else:
-                return value
-            if sent is value or _is_json_form_of(value, sent):
-                return sent
+            snapshot = _json_form(value)
+            if snapshot is _NO_JSON_FORM:
+                continue
+            try:
+                # A value equal to its JSON form is JSON already.
+                is_json = bool(snapshot == value)
+            except (TypeError, ValueError):  # an __eq__ that isn't a bool
+                is_json = False
+            if not is_json:
+                self.snapshots[name] = snapshot
+
+    def as_sent(self, name: str, value: Any) -> Any:
+        """What the client sent for `value`, if the function received `value`
+        and hasn't changed it; otherwise `value` itself."""
+        if self.values.get(name, _NO_JSON_FORM) is not value:
+            # forward_raw() names arguments as the parent does.
+            matches = (key for key in self.snapshots if self.values[key] is value)
+            name = next(matches, "")
+        snapshot = self.snapshots.get(name, _NO_JSON_FORM)
+        if snapshot is _NO_JSON_FORM or _json_form(value) != snapshot:
             return value
+        if name in self.sent:
+            return self.sent[name]
+        default = self.properties.get(name, {}).get("default", _NO_JSON_FORM)
+        if default is not _NO_JSON_FORM and default == snapshot:
+            return deepcopy(default)
         return value
 
 
@@ -654,12 +688,14 @@ class TransformedTool(Tool):
                 if not has_factory_default:
                     arguments[param_name] = deepcopy(param_schema["default"])
 
-        # Under strict validation, forward() may pass on what the client sent
-        # for arguments the function left unchanged; see `_as_sent`.
+        # forward() passes on what the client sent for arguments the function
+        # left unchanged; see `_as_sent`.
         received = (
             None
-            if target is None or not _strict_input_validation()
-            else _ReceivedArguments(sent=arguments, properties=properties, values={})
+            if target is None
+            else _ReceivedArguments(
+                sent=arguments, properties=properties, values={}, snapshots={}
+            )
         )
         token = _current_tool.set(self)
         received_token = _received_arguments.set(received)
